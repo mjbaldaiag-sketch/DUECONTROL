@@ -3705,6 +3705,17 @@ def contract_financing_link_sql(alias="c"):
         ), 0)
     """
 
+def contract_due_link_sql(alias="c"):
+    """Retorna somente o consumo físico do contrato por vínculos de DUE."""
+    return f"""
+        COALESCE((
+            SELECT SUM(mv.valor)
+              FROM due_movimentacoes mv
+             WHERE mv.contrato_id={alias}.id
+               AND mv.tipo='VINCULACAO'
+        ), 0)
+    """
+
 def contract_total_sql(alias="c"):
     """Retorna o valor consolidado de alocações legadas e fechamentos vinculados."""
     return f"""
@@ -3755,6 +3766,7 @@ def update_contract_status(conn, contrato_id):
                          WHERE h.contrato_id=c.id ORDER BY h.id DESC LIMIT 1),
                         'Câmbio Exportação') AS categoria_cambio,
                {contract_total_sql("c")} AS valor_moeda_consolidado,
+               {contract_due_link_sql("c")} AS vinculado_due,
                COALESCE(SUM(CASE WHEN m.tipo='VINCULACAO' THEN m.valor ELSE 0 END), 0)
                + {contract_financing_link_sql("c")} AS vinculado
         FROM contratos c
@@ -3765,17 +3777,18 @@ def update_contract_status(conn, contrato_id):
     if not row:
         return None
     total = decimal_value(row["valor_moeda_consolidado"])
+    vinculado_due = decimal_value(row["vinculado_due"])
     categoria = normalize_cambio_category(row["categoria_cambio"], required=False)
     financeiro = categoria == CATEGORIA_CAMBIO_FINANCEIRO
     saldo = (
         Decimal("0")
         if row["saldo_zerado_manual"] or financeiro
-        else contract_balance(total, row["vinculado"])
+        else contract_balance(total, vinculado_due)
     )
     status = (
         STATUS_CONCLUIDO
         if row["saldo_zerado_manual"] or financeiro
-        else status_from_balance(saldo, row["vinculado"])
+        else status_from_balance(saldo, vinculado_due)
     )
     conn.execute("UPDATE contratos SET status=? WHERE id=?", (status, contrato_id))
     return status
@@ -3800,6 +3813,9 @@ def decorate_due(row):
 
 def decorate_contract(row):
     data = dict(row)
+    status_vinculado = decimal_value(
+        data.pop("vinculado_due", data.get("vinculado"))
+    )
     if data.get("valor_moeda_consolidado") is not None:
         data["valor_moeda"] = data["valor_moeda_consolidado"]
     data["valor_moeda"] = decimal_value(data.get("valor_moeda"))
@@ -3817,7 +3833,10 @@ def decorate_contract(row):
     data["status"] = (
         STATUS_CONCLUIDO
         if data["saldo_zerado_manual"] or financeiro
-        else status_from_balance(data["saldo"], data["vinculado"])
+        else status_from_balance(
+            contract_balance(data.get("valor_moeda"), status_vinculado),
+            status_vinculado,
+        )
     )
     return data
 
@@ -4090,6 +4109,7 @@ def contract_summary(conn, contrato_id):
                          WHERE h.contrato_id=c.id ORDER BY h.id DESC LIMIT 1),
                         'Câmbio Exportação') AS categoria_cambio,
                {contract_total_sql("c")} AS valor_moeda_consolidado,
+               {contract_due_link_sql("c")} AS vinculado_due,
                c.saldo_zerado_manual,
                COALESCE(SUM(CASE WHEN m.tipo='VINCULACAO' THEN m.valor ELSE 0 END),0)
                + {contract_financing_link_sql("c")} AS vinculado
@@ -5881,6 +5901,7 @@ def index():
     contratos = [decorate_contract(row) for row in conn.execute(f"""
         SELECT c.*, e.apelido AS empresa_apelido,
                {contract_total_sql("c")} AS valor_moeda_consolidado,
+               {contract_due_link_sql("c")} AS vinculado_due,
                COALESCE(SUM(CASE WHEN m.tipo='VINCULACAO' THEN m.valor ELSE 0 END),0)
                + {contract_financing_link_sql("c")} AS vinculado
         FROM contratos c
@@ -6173,6 +6194,7 @@ def consulta_contratos(conn, args, paginate=False):
                    c.previsao_embarque_dias
                ) AS previsao_embarque_dias_exibicao,
                {contract_total_sql("c")} AS valor_moeda_consolidado,
+                {contract_due_link_sql("c")} AS vinculado_due,
                COALESCE(SUM(CASE WHEN m.tipo='VINCULACAO' THEN m.valor ELSE 0 END),0)
                + {contract_financing_link_sql("c")} AS vinculado
         FROM contratos c
@@ -6309,6 +6331,7 @@ def _montar_analise_saldos(conn):
                cl.nome AS analise_cliente_nome,
                comp.descricao AS competencia_descricao,
                {contract_total_sql("c")} AS valor_moeda_consolidado,
+                {contract_due_link_sql("c")} AS vinculado_due,
                COALESCE(SUM(CASE WHEN m.tipo='VINCULACAO' THEN m.valor ELSE 0 END), 0)
                + {contract_financing_link_sql("c")} AS vinculado
         FROM contratos c
@@ -10752,6 +10775,7 @@ def carregar_detalhe_due(conn, due_id):
     empresa_cnpj_sql = _global_normalized_cnpj_sql("e.cnpj")
     contratos=[decorate_contract(row) for row in conn.execute(f"""SELECT c.*,
                                {contract_total_sql("c")} AS valor_moeda_consolidado,
+                               {contract_due_link_sql("c")} AS vinculado_due,
                                COALESCE(SUM(CASE WHEN m.tipo='VINCULACAO' THEN m.valor ELSE 0 END),0)
                                + {contract_financing_link_sql("c")} AS vinculado
                                FROM contratos c
@@ -13129,27 +13153,19 @@ def sync_contract_cache(conn, contrato_id, recalculate_brl=False):
                 )
                 if contrato["taxa_cambio"] is not None else None
             )
-    linked = decimal_value(conn.execute("""
+    due_linked = decimal_value(conn.execute("""
         SELECT COALESCE(SUM(valor),0) FROM due_movimentacoes
         WHERE contrato_id=? AND tipo='VINCULACAO'
     """, (contrato_id,)).fetchone()[0])
-    linked += decimal_value(conn.execute(
-        """
-        SELECT COALESCE(SUM(valor_vinculado),0)
-          FROM operacoes_financeiras_contratos
-         WHERE contrato_id=?
-        """,
-        (contrato_id,),
-    ).fetchone()[0])
     categoria = normalize_cambio_category(contrato["categoria_cambio"], required=False)
     if (not contrato["categoria_cambio"] or not str(contrato["categoria_cambio"]).strip()) and central_header:
         categoria = normalize_cambio_category(central_header["categoria_cambio"], required=False)
     financeiro = categoria == CATEGORIA_CAMBIO_FINANCEIRO
-    saldo = Decimal("0") if financeiro else contract_balance(total_value, linked)
+    saldo = Decimal("0") if financeiro else contract_balance(total_value, due_linked)
     status = (
         STATUS_CONCLUIDO
         if contrato["saldo_zerado_manual"] or financeiro
-        else status_from_balance(saldo, linked)
+        else status_from_balance(saldo, due_linked)
     )
     conn.execute("""
         UPDATE contratos SET valor_moeda=?, valor_reais=?, moeda=COALESCE(?,moeda),
