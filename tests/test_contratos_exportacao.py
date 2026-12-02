@@ -146,6 +146,31 @@ class ContractExportInvoiceTests(unittest.TestCase):
             """,
             (due_id, self.zero_contract_id, due_contract_link_id, "2026-09-05", "VINCULACAO", 50),
         )
+        conn.execute(
+            """
+            INSERT INTO dues
+                (numero_due, chave_acesso, cnpj, cliente, cliente_id, moeda, valor_original)
+            VALUES (?,?,?,?,?,?,?)
+            """,
+            (
+                "DUE-OPEN", "22345678901234", "12345678000190",
+                "Trading Teste", 1, "USD", 25,
+            ),
+        )
+        open_due_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            "INSERT INTO due_contratos (due_id, contrato_id, valor_vinculado) VALUES (?,?,?)",
+            (open_due_id, self.open_contract_id, 25),
+        )
+        open_due_contract_link_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            """
+            INSERT INTO due_movimentacoes
+                (due_id, contrato_id, due_contrato_id, data_movimentacao, tipo, valor)
+            VALUES (?,?,?,?,?,?)
+            """,
+            (open_due_id, self.open_contract_id, open_due_contract_link_id, "2026-09-05", "VINCULACAO", 25),
+        )
         conn.commit()
         conn.close()
         self.client = app.app.test_client()
@@ -196,9 +221,37 @@ class ContractExportInvoiceTests(unittest.TestCase):
         invoices = pd.read_excel(BytesIO(workbook_data), sheet_name="Invoices")
         vinculos = pd.read_excel(BytesIO(workbook_data), sheet_name="Vínculos")
 
+        vinculo_columns = vinculos.columns.tolist()
         self.assertEqual(
-            vinculos.columns.tolist()[-2:],
-            ["Empresa - Apelido", "Invoices relacionadas"],
+            [column for column in vinculo_columns if column not in {"Valor na moeda", "Status"}],
+            [
+                "Vínculo ID", "DU-E ID", "Contrato ID", "Número do contrato",
+                "Número da DU-E", "Chave de acesso", "Data de lançamento",
+                "Moeda do contrato", "Valor vinculado registrado",
+                "Valor vinculado calculado", "Observação", "Vínculo criado em",
+                "Empresa - Apelido", "Invoices relacionadas",
+            ],
+        )
+        self.assertEqual(
+            vinculo_columns[vinculo_columns.index("Moeda do contrato") + 1],
+            "Valor na moeda",
+        )
+        self.assertEqual(vinculo_columns[-1], "Status")
+        for contract_number in ("C-OPEN", "C-ZERO"):
+            vinculo_row = vinculos.loc[
+                vinculos["Número do contrato"] == contract_number
+            ].iloc[0]
+            contract_row = contracts.loc[
+                contracts["Número do contrato"] == contract_number
+            ].iloc[0]
+            self.assertEqual(
+                float(vinculo_row["Valor na moeda"]),
+                float(contract_row["Valor na moeda"]),
+            )
+            self.assertEqual(vinculo_row["Status"], contract_row["Status"])
+        self.assertNotEqual(
+            vinculos.loc[vinculos["Número do contrato"] == "C-OPEN", "Valor na moeda"].iloc[0],
+            vinculos.loc[vinculos["Número do contrato"] == "C-ZERO", "Valor na moeda"].iloc[0],
         )
         self.assertEqual(
             vinculos.loc[

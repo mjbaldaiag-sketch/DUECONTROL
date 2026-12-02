@@ -7190,6 +7190,7 @@ def exportar_contratos():
     empresa_apelido_by_contract = {
         row["id"]: row["empresa_apelido"] for row in rows
     }
+    contract_export_fields_by_id = {}
 
     labels = {
         "id": "ID", "numero_contrato": "Número do contrato", "banco": "Banco legado",
@@ -7208,6 +7209,10 @@ def exportar_contratos():
     contratos_data = []
     for row in rows:
         item = decorate_contract(row)
+        contract_export_fields_by_id[item["id"]] = {
+            "valor_moeda": item["valor_moeda"],
+            "status": item["status"],
+        }
         item["invoices_relacionadas"] = " | ".join(
             str(numero) for numero in invoice_numbers_by_contract.get(item["id"], [])
         ) or None
@@ -7245,15 +7250,20 @@ def exportar_contratos():
         "id": "Vínculo ID", "due_id": "DU-E ID", "contrato_id": "Contrato ID",
         "numero_contrato": "Número do contrato", "numero_due": "Número da DU-E",
         "chave_acesso": "Chave de acesso", "data_lancamento": "Data de lançamento",
-        "contrato_moeda": "Moeda do contrato", "valor_vinculado": "Valor vinculado registrado",
+        "contrato_moeda": "Moeda do contrato", "valor_moeda": "Valor na moeda",
+        "valor_vinculado": "Valor vinculado registrado",
         "valor_calculado": "Valor vinculado calculado", "observacao": "Observação",
         "created_at": "Vínculo criado em",
         "empresa_apelido": "Empresa - Apelido",
         "invoices_relacionadas": "Invoices relacionadas",
+        "status": "Status",
     }
     for row in vinculos:
         item = dict(row)
         contrato_id = item.get("contrato_id")
+        contract_export_fields = contract_export_fields_by_id.get(contrato_id, {})
+        item["valor_moeda"] = contract_export_fields.get("valor_moeda")
+        item["status"] = contract_export_fields.get("status")
         item["empresa_apelido"] = empresa_apelido_by_contract.get(contrato_id)
         item["invoices_relacionadas"] = " | ".join(
             str(numero) for numero in invoice_numbers_by_contract.get(contrato_id, [])
