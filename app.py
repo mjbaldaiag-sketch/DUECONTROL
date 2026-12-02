@@ -6300,7 +6300,12 @@ def _montar_analise_saldos(conn):
     """Monta a análise sem persistir ou alterar vínculos."""
     due_global, due_global_params = global_context_sql("due", g.global_context)
     contract_global, contract_global_params = global_context_sql("contract", g.global_context)
-    due_clause = f" WHERE {due_global}" if due_global else ""
+    due_filters = ["d.status_averbacao = ?"]
+    due_params = [STATUS_AVERBACAO_SIM]
+    if due_global:
+        due_filters.append(due_global)
+        due_params.extend(due_global_params)
+    due_clause = " WHERE " + " AND ".join(due_filters)
     contract_clause = f" WHERE {contract_global}" if contract_global else ""
     normalized_due_cnpj = _global_normalized_cnpj_sql("d.cnpj")
     normalized_contract_cnpj = _global_normalized_cnpj_sql("c.cnpj")
@@ -6319,7 +6324,7 @@ def _montar_analise_saldos(conn):
         LEFT JOIN due_movimentacoes m ON m.due_id=d.id
         {due_clause}
         GROUP BY d.id
-    """, due_global_params).fetchall()
+    """, due_params).fetchall()
     dues = [decorate_due(row) for row in due_rows]
     dues = [due for due in dues if due["saldo"] > SALDO_TOLERANCE]
 
@@ -9754,10 +9759,11 @@ def dues_disponiveis_para_vinculo(conn, contrato):
         FROM dues d
         LEFT JOIN due_movimentacoes m ON m.due_id=d.id
         JOIN empresas e ON e.id=? AND {due_cnpj_sql}={empresa_cnpj_sql}
+        WHERE d.status_averbacao=?
         GROUP BY d.id
         HAVING d.valor_original-COALESCE(SUM({movement_effect_sql()}), 0)>?
         ORDER BY d.numero_due
-    """, (empresa_id, float(SALDO_TOLERANCE))).fetchall()
+    """, (empresa_id, STATUS_AVERBACAO_SIM, float(SALDO_TOLERANCE))).fetchall()
     return [decorate_due(row) for row in rows]
 
 
@@ -10869,9 +10875,14 @@ def movimentacao(due_id):
     return redirect(url_for("due_detalhe", due_id=due_id))
 
 def registrar_vinculo_due(conn, due_id, contrato_id, form):
-    due=conn.execute("SELECT valor_original, cnpj FROM dues WHERE id=?",(due_id,)).fetchone()
+    due=conn.execute(
+        "SELECT valor_original, cnpj, status_averbacao FROM dues WHERE id=?",
+        (due_id,),
+    ).fetchone()
     if not due:
         raise ValueError("DU-E não encontrada.")
+    if due["status_averbacao"] != STATUS_AVERBACAO_SIM:
+        raise ValueError("A DU-E não está averbada e não pode receber vínculos de saldo.")
     contrato=contract_summary(conn, contrato_id)
     if not contrato:
         raise ValueError("Contrato Câmbio não encontrado.")
@@ -14968,7 +14979,8 @@ def financiamento_operation_detail(conn, operacao_id):
     """, (operacao_id,)).fetchall()
     data["dues"] = conn.execute("""
         SELECT od.*, d.numero_due, d.chave_acesso, d.cnpj AS due_cnpj,
-               d.moeda AS due_moeda, d.valor_original AS due_valor_original
+               d.moeda AS due_moeda, d.valor_original AS due_valor_original,
+               d.status_averbacao AS due_status_averbacao
           FROM operacoes_financeiras_dues od
           JOIN dues d ON d.id=od.due_id
          WHERE od.operacao_financeira_id=?
@@ -15027,8 +15039,12 @@ def financiamento_due_link_total(conn, due_id, exclude_id=None):
 
 
 def financiamento_due_available(conn, due_id, exclude_id=None):
-    due = conn.execute("SELECT valor_original FROM dues WHERE id=?", (due_id,)).fetchone()
+    due = conn.execute(
+        "SELECT valor_original, status_averbacao FROM dues WHERE id=?", (due_id,)
+    ).fetchone()
     if not due:
+        return Decimal("0")
+    if due["status_averbacao"] != STATUS_AVERBACAO_SIM:
         return Decimal("0")
     return due_balance(
         due["valor_original"],
@@ -15333,6 +15349,8 @@ def financiamento_opcoes_dues(conn, operation):
         "SELECT * FROM dues WHERE moeda=? ORDER BY numero_due, id",
         (operation["moeda"],),
     ).fetchall():
+        if item["status_averbacao"] != STATUS_AVERBACAO_SIM:
+            continue
         if re.sub(r"\D", "", str(item["cnpj"] or "")) != re.sub(r"\D", "", str(empresa_cnpj or "")):
             continue
         data = dict(item)
@@ -17267,6 +17285,8 @@ def financiamento_validar_link_due(conn, operation, due_id, amount, link_id=None
     due = conn.execute("SELECT * FROM dues WHERE id=?", (due_id,)).fetchone()
     if not due:
         raise ValueError("DUE não encontrada.")
+    if due["status_averbacao"] != STATUS_AVERBACAO_SIM:
+        raise ValueError("A DUE não está averbada e não pode receber vínculos de saldo.")
     company = conn.execute("SELECT cnpj FROM empresas WHERE id=?", (operation["empresa_id"],)).fetchone()
     if not company or re.sub(r"\D", "", str(company["cnpj"] or "")) != re.sub(r"\D", "", str(due["cnpj"] or "")):
         raise ValueError("A DUE e a operação devem pertencer à mesma empresa.")
