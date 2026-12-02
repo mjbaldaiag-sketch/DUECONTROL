@@ -3689,6 +3689,111 @@ def due_effect(conn, due_id):
     return conn.execute(f"""SELECT COALESCE(SUM({movement_effect_sql()}),0)
                             FROM due_movimentacoes m WHERE m.due_id=?""", (due_id,)).fetchone()[0]
 
+
+def due_deletion_blockers(conn, due_id):
+    """Retorna os relacionamentos que impedem a exclusao segura de uma DUE."""
+    blockers = []
+
+    movements = conn.execute(
+        """
+        SELECT COUNT(*) AS total,
+               GROUP_CONCAT(DISTINCT tipo) AS tipos
+        FROM due_movimentacoes
+        WHERE due_id=?
+        """,
+        (due_id,),
+    ).fetchone()
+    if movements["total"]:
+        types = movements["tipos"] or "movimentacoes"
+        blockers.append(
+            f"{movements['total']} movimentacao(oes) registrada(s) ({types})"
+        )
+
+    contracts = conn.execute(
+        """
+        SELECT COUNT(*) AS total,
+               GROUP_CONCAT(DISTINCT c.numero_contrato) AS numeros
+        FROM due_contratos v
+        LEFT JOIN contratos c ON c.id=v.contrato_id
+        WHERE v.due_id=?
+        """,
+        (due_id,),
+    ).fetchone()
+    if contracts["total"]:
+        numbers = contracts["numeros"] or ""
+        suffix = f": {numbers}" if numbers else ""
+        blockers.append(
+            f"{contracts['total']} vinculo(s) com Contrato(s) Cambio{suffix}"
+        )
+
+    invoices = conn.execute(
+        """
+        SELECT COUNT(*) AS total,
+               GROUP_CONCAT(DISTINCT i.numero_invoice) AS numeros
+        FROM due_invoice di
+        LEFT JOIN invoices i ON i.id=di.invoice_id
+        WHERE di.due_id=?
+        """,
+        (due_id,),
+    ).fetchone()
+    if invoices["total"]:
+        numbers = invoices["numeros"] or ""
+        suffix = f": {numbers}" if numbers else ""
+        blockers.append(
+            f"{invoices['total']} vinculo(s) com Invoice(s){suffix}"
+        )
+
+    financing = conn.execute(
+        """
+        SELECT COUNT(*) AS total,
+               GROUP_CONCAT(DISTINCT o.numero_operacao) AS numeros
+        FROM operacoes_financeiras_dues od
+        LEFT JOIN operacoes_financeiras o
+          ON o.id=od.operacao_financeira_id
+        WHERE od.due_id=?
+        """,
+        (due_id,),
+    ).fetchone()
+    if financing["total"]:
+        numbers = financing["numeros"] or ""
+        suffix = f": {numbers}" if numbers else ""
+        blockers.append(
+            f"{financing['total']} vinculo(s) com Operacao(oes) Financeira(s){suffix}"
+        )
+
+    return blockers
+
+
+def due_deletion_label(due):
+    return f"DU-E {due['numero_due']}"
+
+
+def delete_due_if_unlinked(conn, due_id):
+    """Exclui uma DUE somente quando ela nao possui relacionamentos."""
+    due = conn.execute(
+        "SELECT id, numero_due FROM dues WHERE id=?",
+        (due_id,),
+    ).fetchone()
+    if not due:
+        raise ValueError("DU-E nao encontrada.")
+
+    blockers = due_deletion_blockers(conn, due_id)
+    if blockers:
+        return {"deleted": False, "due": due, "blockers": blockers}
+
+    cursor = conn.execute("DELETE FROM dues WHERE id=?", (due_id,))
+    if cursor.rowcount != 1:
+        raise sqlite3.DatabaseError("A DU-E nao foi excluida.")
+    return {"deleted": True, "due": due, "blockers": []}
+
+
+def due_deletion_blocked_message(result):
+    return (
+        f"{due_deletion_label(result['due'])} nao excluida: "
+        f"{'; '.join(result['blockers'])}. Remova os relacionamentos antes de tentar excluir."
+    )
+
+
 def due_balance(valor_original, utilizado):
     return normalize_balance(decimal_value(valor_original) - decimal_value(utilizado))
 
@@ -3828,7 +3933,7 @@ def decorate_contract(row):
     data["saldo"] = (
         Decimal("0")
         if data["saldo_zerado_manual"] or financeiro
-        else contract_balance(data.get("valor_moeda"), data["vinculado"])
+        else contract_balance(data.get("valor_moeda"), status_vinculado)
     )
     data["status"] = (
         STATUS_CONCLUIDO
@@ -7082,6 +7187,10 @@ def exportar_contratos():
             invoice_ids_by_contract[contract_id].add(row["invoice_id"])
             invoice_numbers_by_contract[contract_id].append(row["numero_invoice"])
 
+    empresa_apelido_by_contract = {
+        row["id"]: row["empresa_apelido"] for row in rows
+    }
+
     labels = {
         "id": "ID", "numero_contrato": "Número do contrato", "banco": "Banco legado",
         "banco_credito": "Banco de Crédito", "banco_liquidacao": "Banco de Liquidação",
@@ -7139,9 +7248,20 @@ def exportar_contratos():
         "contrato_moeda": "Moeda do contrato", "valor_vinculado": "Valor vinculado registrado",
         "valor_calculado": "Valor vinculado calculado", "observacao": "Observação",
         "created_at": "Vínculo criado em",
+        "empresa_apelido": "Empresa - Apelido",
+        "invoices_relacionadas": "Invoices relacionadas",
     }
     for row in vinculos:
-        vinculos_data.append({vinculo_labels.get(key, key): excel_value(value, key) for key, value in dict(row).items()})
+        item = dict(row)
+        contrato_id = item.get("contrato_id")
+        item["empresa_apelido"] = empresa_apelido_by_contract.get(contrato_id)
+        item["invoices_relacionadas"] = " | ".join(
+            str(numero) for numero in invoice_numbers_by_contract.get(contrato_id, [])
+        ) or None
+        vinculos_data.append({
+            vinculo_labels.get(key, key): excel_value(value, key)
+            for key, value in item.items()
+        })
 
     contrato_columns = list(labels.values())
     invoice_columns = list(invoice_labels.values())
@@ -10648,24 +10768,23 @@ def excluir_dues_lote():
         due_ids = selected_record_ids(request.form)
         conn.execute("BEGIN IMMEDIATE")
         ensure_existing_record_ids(conn, "dues", due_ids, "DU-Es")
-        placeholders = ",".join("?" for _ in due_ids)
-        contrato_rows = conn.execute(f"""
-            SELECT DISTINCT contrato_id
-            FROM due_movimentacoes
-            WHERE due_id IN ({placeholders}) AND contrato_id IS NOT NULL
-            UNION
-            SELECT DISTINCT contrato_id
-            FROM due_contratos
-            WHERE due_id IN ({placeholders})
-        """, due_ids + due_ids).fetchall()
-        contrato_ids = [row[0] for row in contrato_rows]
-
-        conn.execute(f"DELETE FROM due_movimentacoes WHERE due_id IN ({placeholders})", due_ids)
-        conn.execute(f"DELETE FROM due_contratos WHERE due_id IN ({placeholders})", due_ids)
-        conn.execute(f"DELETE FROM dues WHERE id IN ({placeholders})", due_ids)
-        recalculate_statuses(conn, due_ids=[], contrato_ids=contrato_ids)
+        deleted = []
+        blocked = []
+        for due_id in due_ids:
+            result = delete_due_if_unlinked(conn, due_id)
+            if result["deleted"]:
+                deleted.append(result["due"])
+            else:
+                blocked.append(result)
         conn.commit()
-        flash(f"{len(due_ids)} DU-E(s) excluída(s) com sucesso.", "success")
+        if deleted:
+            labels = ", ".join(due_deletion_label(due) for due in deleted)
+            flash(f"DUE(s) excluida(s) com sucesso: {labels}.", "success")
+        if blocked:
+            details = " | ".join(
+                due_deletion_blocked_message(result) for result in blocked
+            )
+            flash(f"DUE(s) nao excluida(s): {details}", "danger")
     except ValueError as exc:
         conn.rollback()
         flash(str(exc), "danger")
@@ -11022,12 +11141,47 @@ def editar_due(due_id):
         if request.method == "POST"
         else due["status_averbacao"]
     )
+    deletion_blockers = due_deletion_blockers(conn, due_id)
     conn.close()
     return render_template("due_form.html", due=due, empresas=empresas, empresa_id=empresa_id,
                            clientes=clientes, cliente_id=cliente_id,
                            competencias=competencias, competencia_id=competencia_id,
                            status_averbacao=status_averbacao,
-                           status_averbacao_options=STATUS_AVERBACAO_OPTIONS)
+                           status_averbacao_options=STATUS_AVERBACAO_OPTIONS,
+                           due_deletion_blockers=deletion_blockers)
+
+
+@app.route("/due/<int:due_id>/excluir", methods=["POST"])
+def excluir_due(due_id):
+    conn = db()
+    redirect_target = url_for("consulta_dues")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        result = delete_due_if_unlinked(conn, due_id)
+        if not result["deleted"]:
+            conn.rollback()
+            redirect_target = url_for("editar_due", due_id=due_id)
+            flash(due_deletion_blocked_message(result), "danger")
+        else:
+            conn.commit()
+            flash(
+                f"{due_deletion_label(result['due'])} excluida com sucesso.",
+                "success",
+            )
+    except ValueError as exc:
+        conn.rollback()
+        if "nao encontrada" in str(exc).lower():
+            return "DU-E nao encontrada", 404
+        flash(str(exc), "danger")
+    except (sqlite3.Error, OverflowError):
+        conn.rollback()
+        flash("Nao foi possivel concluir a exclusao da DUE.", "danger")
+    except Exception:
+        conn.rollback()
+        flash("Nao foi possivel concluir a exclusao da DUE.", "danger")
+    finally:
+        conn.close()
+    return redirect(redirect_target)
 
 def carregar_detalhe_due(conn, due_id):
     due_cnpj_sql = _global_normalized_cnpj_sql("d.cnpj")

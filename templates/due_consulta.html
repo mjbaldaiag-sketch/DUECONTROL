@@ -18,7 +18,7 @@
   <div class="filter-actions"><button type="submit">Filtrar</button><button class="secondary" type="submit" formaction="{{ url_for('exportar_dues') }}" formmethod="get">Exportar Excel</button><a class="btn secondary" href="{{ url_for('consulta_dues') }}">Limpar filtros</a></div>
 </form>
 
-<form method="post" action="{{ url_for('excluir_dues_lote') }}" class="batch-form" data-batch-form data-confirm-message="Excluir os {count} DU-E(s) selecionado(s)? Os vínculos, movimentações e saldos relacionados serão removidos.">
+<form method="post" action="{{ url_for('excluir_dues_lote') }}" class="batch-form" data-batch-form data-confirm-message="Excluir os {count} DU-E(s) selecionado(s)? Somente DUEs sem relacionamentos serao excluidas; as bloqueadas permanecerao.">
 {% for key, value in request.args.items() %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}
 <div class="batch-toolbar"><span class="muted"><strong data-batch-count>0</strong> selecionado(s) nesta página</span><button type="submit" class="btn batch-delete" data-batch-submit disabled>Excluir selecionados</button></div>
 <div class="table-wrap"><table class="compact-table" data-sortable-server><thead><tr>

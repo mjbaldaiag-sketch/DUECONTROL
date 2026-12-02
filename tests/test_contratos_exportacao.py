@@ -194,6 +194,24 @@ class ContractExportInvoiceTests(unittest.TestCase):
         self.assertEqual(workbook.sheet_names, ["Contratos", "Invoices", "Vínculos"])
         contracts = pd.read_excel(BytesIO(workbook_data), sheet_name="Contratos")
         invoices = pd.read_excel(BytesIO(workbook_data), sheet_name="Invoices")
+        vinculos = pd.read_excel(BytesIO(workbook_data), sheet_name="Vínculos")
+
+        self.assertEqual(
+            vinculos.columns.tolist()[-2:],
+            ["Empresa - Apelido", "Invoices relacionadas"],
+        )
+        self.assertEqual(
+            vinculos.loc[
+                vinculos["Número do contrato"] == "C-ZERO", "Empresa - Apelido"
+            ].iloc[0],
+            "Exportadora",
+        )
+        self.assertEqual(
+            vinculos.loc[
+                vinculos["Número do contrato"] == "C-ZERO", "Invoices relacionadas"
+            ].iloc[0],
+            "INV-ZERO",
+        )
 
         self.assertIn("Invoices relacionadas", contracts.columns)
         self.assertEqual(

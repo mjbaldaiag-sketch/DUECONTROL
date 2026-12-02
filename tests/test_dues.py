@@ -46,6 +46,33 @@ class DueNumberTests(unittest.TestCase):
             "observacao": "",
         }
 
+    def _insert_due(self, numero, value=100):
+        conn = app.db()
+        sequence = conn.execute("SELECT COUNT(*) FROM dues").fetchone()[0] + 1
+        conn.execute(
+            """
+            INSERT INTO dues
+                (numero_due, chave_acesso, cnpj, cliente, cliente_id, moeda,
+                 valor_original, status, status_averbacao)
+            VALUES (?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                numero,
+                f"{sequence:014d}",
+                "45765914000181",
+                "Cliente Teste",
+                1,
+                "USD",
+                value,
+                "PENDENTE",
+                "SIM",
+            ),
+        )
+        due_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.commit()
+        conn.close()
+        return due_id
+
     def test_normalizes_complete_numbers_and_allows_partial_filters(self):
         self.assertEqual(
             app.normalize_numero_due("26br0009519589"),
@@ -208,6 +235,182 @@ class DueNumberTests(unittest.TestCase):
         conn.close()
         self.assertEqual(row["created_at"], "2026-08-20 09:30:00")
         self.assertEqual(row["data_due"], "2026-08-15")
+
+    def test_edit_form_allows_deleting_due_without_relationships(self):
+        due_id = self._insert_due("DUE-DELETE-FREE")
+
+        response = self.client.get(f"/due/{due_id}/editar")
+
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn(f'action="/due/{due_id}/excluir"', html)
+        self.assertIn("Excluir DUE", html)
+        self.assertNotIn("disabled title=\"Remova os relacionamentos", html)
+
+        response = self.client.post(f"/due/{due_id}/excluir")
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/dues", response.location)
+        conn = app.db()
+        self.assertIsNone(
+            conn.execute("SELECT id FROM dues WHERE id=?", (due_id,)).fetchone()
+        )
+        conn.close()
+
+    def test_due_deletion_is_blocked_by_each_relationship_type(self):
+        relationship_names = ("movement", "contract", "invoice", "financing")
+        for relationship in relationship_names:
+            with self.subTest(relationship=relationship):
+                due_id = self._insert_due(f"DUE-BLOCK-{relationship.upper()}")
+                conn = app.db()
+                if relationship == "movement":
+                    conn.execute(
+                        """
+                        INSERT INTO due_movimentacoes
+                            (due_id, data_movimentacao, tipo, valor)
+                        VALUES (?,?,?,?)
+                        """,
+                        (due_id, "2026-09-01", "UTILIZACAO", 10),
+                    )
+                elif relationship == "contract":
+                    conn.execute(
+                        "INSERT INTO contratos (numero_contrato, moeda, valor_moeda) VALUES (?,?,?)",
+                        (f"CONTRACT-{due_id}", "USD", 100),
+                    )
+                    contract_id = conn.execute(
+                        "SELECT last_insert_rowid()"
+                    ).fetchone()[0]
+                    conn.execute(
+                        "INSERT INTO due_contratos (due_id, contrato_id, valor_vinculado) VALUES (?,?,?)",
+                        (due_id, contract_id, 10),
+                    )
+                elif relationship == "invoice":
+                    conn.execute(
+                        """
+                        INSERT INTO invoices
+                            (empresa_id, numero_invoice, tipo_documento, moeda, valor_moeda)
+                        VALUES (?,?,?,?,?)
+                        """,
+                        (1, f"INVOICE-{due_id}", "COMMERCIAL_INVOICE", "USD", 100),
+                    )
+                    invoice_id = conn.execute(
+                        "SELECT last_insert_rowid()"
+                    ).fetchone()[0]
+                    conn.execute(
+                        "INSERT INTO due_invoice (due_id, invoice_id, valor_vinculado) VALUES (?,?,?)",
+                        (due_id, invoice_id, 10),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO operacoes_financeiras
+                            (numero_operacao, empresa_id, moeda, categoria_operacao,
+                             valor_contratado_moeda, valor_contratado_brl)
+                        VALUES (?,?,?,?,?,?)
+                        """,
+                        (f"OPERATION-{due_id}", 1, "USD", "ACC", 100, 0),
+                    )
+                    operation_id = conn.execute(
+                        "SELECT last_insert_rowid()"
+                    ).fetchone()[0]
+                    conn.execute(
+                        """
+                        INSERT INTO operacoes_financeiras_dues
+                            (operacao_financeira_id, due_id, moeda, valor_vinculado)
+                        VALUES (?,?,?,?)
+                        """,
+                        (operation_id, due_id, "USD", 10),
+                    )
+                conn.commit()
+                conn.close()
+
+                response = self.client.post(
+                    f"/due/{due_id}/excluir", follow_redirects=True
+                )
+
+                self.assertEqual(response.status_code, 200)
+                html = response.get_data(as_text=True)
+                self.assertIn("Exclusao bloqueada", html)
+                conn = app.db()
+                self.assertIsNotNone(
+                    conn.execute("SELECT id FROM dues WHERE id=?", (due_id,)).fetchone()
+                )
+                conn.close()
+
+    def test_due_edit_shows_blocking_reasons_and_disabled_delete_button(self):
+        due_id = self._insert_due("DUE-EDIT-BLOCKED")
+        conn = app.db()
+        conn.execute(
+            "INSERT INTO due_movimentacoes (due_id, data_movimentacao, tipo, valor) VALUES (?,?,?,?)",
+            (due_id, "2026-09-01", "UTILIZACAO", 10),
+        )
+        conn.commit()
+        conn.close()
+
+        response = self.client.get(f"/due/{due_id}/editar")
+
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn("disabled title=\"Remova os relacionamentos", html)
+        self.assertIn("movimentacao", html)
+        self.assertNotIn(f'action="/due/{due_id}/excluir"', html)
+
+    def test_due_delete_returns_not_found_for_unknown_due(self):
+        response = self.client.post("/due/999999/excluir")
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_due_batch_deletes_only_free_dues_and_preserves_blocked_links(self):
+        free_id = self._insert_due("DUE-BATCH-FREE")
+        blocked_id = self._insert_due("DUE-BATCH-BLOCKED")
+        conn = app.db()
+        conn.execute(
+            "INSERT INTO due_movimentacoes (due_id, data_movimentacao, tipo, valor) VALUES (?,?,?,?)",
+            (blocked_id, "2026-09-01", "UTILIZACAO", 10),
+        )
+        conn.commit()
+        conn.close()
+
+        listing = self.client.get("/dues").get_data(as_text=True)
+        self.assertIn("Somente DUEs sem relacionamentos", listing)
+
+        response = self.client.post(
+            "/dues/excluir-lote",
+            data={"selected_ids": [str(free_id), str(blocked_id)]},
+            follow_redirects=True,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn("DUE-BATCH-BLOCKED", html)
+        self.assertIn("movimentacao", html)
+        conn = app.db()
+        self.assertIsNone(conn.execute("SELECT id FROM dues WHERE id=?", (free_id,)).fetchone())
+        self.assertIsNotNone(conn.execute("SELECT id FROM dues WHERE id=?", (blocked_id,)).fetchone())
+        self.assertEqual(
+            conn.execute(
+                "SELECT COUNT(*) FROM due_movimentacoes WHERE due_id=?",
+                (blocked_id,),
+            ).fetchone()[0],
+            1,
+        )
+        conn.close()
+
+    def test_due_batch_rejects_invalid_selection_without_partial_delete(self):
+        due_id = self._insert_due("DUE-BATCH-STALE")
+
+        response = self.client.post(
+            "/dues/excluir-lote",
+            data={"selected_ids": [str(due_id), "999999"]},
+            follow_redirects=True,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        conn = app.db()
+        self.assertIsNotNone(
+            conn.execute("SELECT id FROM dues WHERE id=?", (due_id,)).fetchone()
+        )
+        conn.close()
 
     def test_filter_matches_unformatted_and_partial_values(self):
         conn = app.db()

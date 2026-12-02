@@ -81,9 +81,53 @@ class ContractLinkAnalysisTests(unittest.TestCase):
             saldo_zerado_manual=1,
             banco_id=self.bank_id,
         )
+        self.contract_ppe_only = self._contract(
+            conn, "C-PPE-ONLY", "11222333000181", self.client_one, "Cliente Um", "USD", 100,
+            banco_id=self.bank_id,
+        )
+        self.contract_due_and_ppe = self._contract(
+            conn, "C-DUE-AND-PPE", "11222333000181", self.client_one, "Cliente Um", "USD", 100,
+            banco_id=self.bank_id,
+        )
+
+        operation_id = conn.execute(
+            """
+            INSERT INTO operacoes_financeiras
+                (cliente_id, empresa_id, moeda, categoria_operacao,
+                 valor_contratado_moeda, valor_contratado_brl)
+            VALUES (?,?,?,?,?,?)
+            """,
+            (self.client_one, 1, "USD", "PPE", 100, 0),
+        ).lastrowid
+        conn.execute(
+            """
+            INSERT INTO operacoes_financeiras_contratos
+                (operacao_financeira_id, contrato_id, moeda, valor_vinculado)
+            VALUES (?,?,?,?)
+            """,
+            (operation_id, self.contract_ppe_only, "USD", 100),
+        )
+        mixed_operation_id = conn.execute(
+            """
+            INSERT INTO operacoes_financeiras
+                (cliente_id, empresa_id, moeda, categoria_operacao,
+                 valor_contratado_moeda, valor_contratado_brl)
+            VALUES (?,?,?,?,?,?)
+            """,
+            (self.client_one, 1, "USD", "PPE", 20, 0),
+        ).lastrowid
+        conn.execute(
+            """
+            INSERT INTO operacoes_financeiras_contratos
+                (operacao_financeira_id, contrato_id, moeda, valor_vinculado)
+            VALUES (?,?,?,?)
+            """,
+            (mixed_operation_id, self.contract_due_and_ppe, "USD", 20),
+        )
 
         self._movement(conn, self.due_main, None, "UTILIZACAO", 20)
         self._link(conn, self.due_main, self.contract_main, 30)
+        self._link(conn, self.due_main, self.contract_due_and_ppe, 30)
         self._movement(conn, self.due_consumed, None, "UTILIZACAO", 40)
         self._link(conn, self.due_eur, self.contract_eur, 10)
         self._link(conn, self.due_not_averbated, self.contract_main, 100)
@@ -194,10 +238,10 @@ class ContractLinkAnalysisTests(unittest.TestCase):
 
         main = rows[("Principal", "USD")]
         self.assertEqual(main["total_due"], Decimal("140"))
-        self.assertEqual(main["total_contrato"], Decimal("280"))
-        self.assertEqual(main["total_due_vinculado"], Decimal("30"))
-        self.assertEqual(main["saldo_due"], Decimal("50"))
-        self.assertEqual(main["saldo_contrato"], Decimal("250"))
+        self.assertEqual(main["total_contrato"], Decimal("480"))
+        self.assertEqual(main["total_due_vinculado"], Decimal("60"))
+        self.assertEqual(main["saldo_due"], Decimal("20"))
+        self.assertEqual(main["saldo_contrato"], Decimal("420"))
 
         secondary = rows[("Secundaria", "USD")]
         self.assertEqual(secondary["total_due"], Decimal("70"))
@@ -210,9 +254,29 @@ class ContractLinkAnalysisTests(unittest.TestCase):
         data = self._data()
         main = next(row for row in data["linhas"] if row["empresa"] == "Principal" and row["moeda"] == "USD")
         self.assertEqual(main["total_due"], Decimal("140"))
-        self.assertEqual(main["total_due_vinculado"], Decimal("30"))
-        self.assertEqual(main["saldo_due"], Decimal("50"))
-        self.assertEqual(main["saldo_contrato"], Decimal("250"))
+        self.assertEqual(main["total_due_vinculado"], Decimal("60"))
+        self.assertEqual(main["saldo_due"], Decimal("20"))
+        self.assertEqual(main["saldo_contrato"], Decimal("420"))
+
+    def test_ppe_only_contract_keeps_full_balance_and_financing_link(self):
+        conn = app.db()
+        try:
+            summary = app.contract_summary(conn, self.contract_ppe_only)
+        finally:
+            conn.close()
+
+        self.assertEqual(summary["vinculado"], Decimal("100"))
+        self.assertEqual(summary["saldo"], Decimal("100"))
+
+    def test_due_and_ppe_contract_reduces_balance_only_by_due(self):
+        conn = app.db()
+        try:
+            summary = app.contract_summary(conn, self.contract_due_and_ppe)
+        finally:
+            conn.close()
+
+        self.assertEqual(summary["vinculado"], Decimal("50"))
+        self.assertEqual(summary["saldo"], Decimal("70"))
 
     def test_counterparty_context_filters_due_and_contracts_through_existing_relations(self):
         data = self._data(self._context("contraparte", self.bank_id))
@@ -246,7 +310,7 @@ class ContractLinkAnalysisTests(unittest.TestCase):
         rows = {(row["empresa"], row["moeda"]): row for row in data["linhas"]}
         self.assertEqual(set(rows), {("Principal", "USD")})
         self.assertEqual(rows[("Principal", "USD")]["total_due"], Decimal("100"))
-        self.assertEqual(rows[("Principal", "USD")]["total_contrato"], Decimal("200"))
+        self.assertEqual(rows[("Principal", "USD")]["total_contrato"], Decimal("300"))
 
     def test_route_requires_party_and_is_read_only(self):
         conn = app.db()
