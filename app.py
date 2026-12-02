@@ -4132,6 +4132,7 @@ GLOBAL_CONTEXT_ENDPOINTS = frozenset({
     "gestao_fechamentos_invoices",
     "lista_contratos",
     "analise_saldos_contratos",
+    "analise_vinculos_contratos",
     "consulta_dues",
     "lista_producoes",
     "novo_producao",
@@ -6296,6 +6297,199 @@ def analise_saldos_sorting(args):
     )
 
 
+def _analise_vinculos_sort_value(item, sort):
+    if sort == "empresa":
+        prioridade = item.get("_empresa_prioridade")
+        try:
+            prioridade = int(prioridade) if prioridade is not None else None
+        except (TypeError, ValueError):
+            prioridade = None
+        return prioridade, item.get("_empresa_id") or 0
+    if sort == "moeda":
+        return str(item.get("moeda") or "").strip().upper()
+    return decimal_value(item.get(sort))
+
+
+def _ordenar_analise_vinculos(items, sort, direction):
+    items = list(items)
+    reverse = direction == "DESC"
+    if sort == "empresa":
+        configured = [item for item in items if item.get("_empresa_prioridade") is not None]
+        unconfigured = [item for item in items if item.get("_empresa_prioridade") is None]
+        configured.sort(key=lambda item: _analise_vinculos_sort_value(item, sort), reverse=reverse)
+        unconfigured.sort(key=lambda item: item.get("_empresa_id") or 0, reverse=reverse)
+        return configured + unconfigured
+
+    items.sort(key=lambda item: _analise_vinculos_sort_value(item, sort), reverse=reverse)
+    return items
+
+
+def analise_vinculos_sorting(args):
+    fields = {
+        "empresa": ("empresa", "text"),
+        "moeda": ("moeda", "text"),
+        "total_due": ("total_due", "number"),
+        "total_contrato": ("total_contrato", "number"),
+        "total_due_vinculado": ("total_due_vinculado", "number"),
+        "saldo_due": ("saldo_due", "number"),
+        "saldo_contrato": ("saldo_contrato", "number"),
+    }
+    return fields, *build_sorting(
+        args,
+        fields,
+        default_sort="empresa",
+        default_direction="ASC",
+    )
+
+
+def _montar_analise_vinculos(conn):
+    """Monta a consolidação de vínculos sem persistir ou alterar registros."""
+    context = getattr(g, "global_context", {}) or {}
+    selected_party = next(
+        (
+            item for item in context.get("partes", [])
+            if item.get("key") == context.get("party_key")
+        ),
+        None,
+    )
+    result = {
+        "linhas": [],
+        "totais_gerais": [],
+        "sem_selecao": selected_party is None,
+        "parte_selecionada": selected_party,
+    }
+    if selected_party is None:
+        return result
+
+    due_global, due_global_params = global_context_sql("due", context)
+    contract_global, contract_global_params = global_context_sql("contract", context)
+    due_filters = ["d.status_averbacao = ?"]
+    due_params = [STATUS_AVERBACAO_SIM]
+    if due_global:
+        due_filters.append(due_global)
+        due_params.extend(due_global_params)
+    due_clause = " WHERE " + " AND ".join(due_filters)
+    contract_clause = f" WHERE {contract_global}" if contract_global else ""
+    normalized_due_cnpj = _global_normalized_cnpj_sql("d.cnpj")
+    normalized_contract_cnpj = _global_normalized_cnpj_sql("c.cnpj")
+    normalized_company_cnpj = _global_normalized_cnpj_sql("e.cnpj")
+    valid_contract_link = (
+        "CASE WHEN m.tipo='VINCULACAO' AND "
+        "(m.due_id IS NULL OR linked_due.status_averbacao=?) "
+        "THEN m.valor ELSE 0 END"
+    )
+
+    due_rows = conn.execute(f"""
+        SELECT d.*, e.id AS analise_empresa_id,
+               e.razao_social AS analise_empresa_razao_social,
+               e.apelido AS analise_empresa_apelido,
+               e.prioridade AS analise_empresa_prioridade,
+               cl.nome AS analise_cliente_nome,
+               COALESCE(SUM({movement_effect_sql('m')}), 0) AS utilizado,
+               COALESCE(SUM(CASE WHEN m.tipo='VINCULACAO' THEN m.valor ELSE 0 END), 0)
+                   AS total_vinculado
+        FROM dues d
+        JOIN empresas e ON {normalized_due_cnpj}={normalized_company_cnpj}
+        LEFT JOIN clientes cl ON cl.id=d.cliente_id
+        LEFT JOIN due_movimentacoes m ON m.due_id=d.id
+        {due_clause}
+        GROUP BY d.id
+    """, due_params).fetchall()
+    dues = [decorate_due(row) for row in due_rows]
+    for due, row in zip(dues, due_rows):
+        due["total_vinculado"] = decimal_value(row["total_vinculado"])
+
+    contract_rows = conn.execute(f"""
+        SELECT c.*, e.id AS analise_empresa_id,
+               e.razao_social AS analise_empresa_razao_social,
+               e.apelido AS analise_empresa_apelido,
+               e.prioridade AS analise_empresa_prioridade,
+               cl.nome AS analise_cliente_nome,
+               comp.descricao AS competencia_descricao,
+               {contract_total_sql("c")} AS valor_moeda_consolidado,
+               COALESCE(SUM({valid_contract_link}), 0) AS vinculado_due,
+               COALESCE(SUM({valid_contract_link}), 0)
+               + {contract_financing_link_sql("c")} AS vinculado
+        FROM contratos c
+        JOIN empresas e ON {normalized_contract_cnpj}={normalized_company_cnpj}
+        LEFT JOIN clientes cl ON cl.id=c.cliente_id
+        LEFT JOIN competencias comp ON comp.id=c.competencia_id
+        LEFT JOIN due_movimentacoes m ON m.contrato_id=c.id
+        LEFT JOIN dues linked_due ON linked_due.id=m.due_id
+        {contract_clause}
+        GROUP BY c.id
+    """, [STATUS_AVERBACAO_SIM, STATUS_AVERBACAO_SIM, *contract_global_params]).fetchall()
+    contratos = [decorate_contract(row) for row in contract_rows]
+    contratos = [
+        contrato for contrato in contratos
+        if contrato["categoria_cambio"] != CATEGORIA_CAMBIO_FINANCEIRO
+        and not contrato["saldo_zerado_manual"]
+    ]
+
+    groups = {}
+
+    def group_for(record):
+        key = (
+            record.get("analise_empresa_id"),
+            str(record.get("moeda") or "").strip().upper(),
+        )
+        return groups.setdefault(key, {
+            "empresa": (
+                record.get("analise_empresa_apelido")
+                or record.get("analise_empresa_razao_social")
+            ),
+            "moeda": key[1],
+            "total_due": Decimal("0"),
+            "total_contrato": Decimal("0"),
+            "total_due_vinculado": Decimal("0"),
+            "saldo_due": Decimal("0"),
+            "saldo_contrato": Decimal("0"),
+            "_empresa_id": key[0],
+            "_empresa_prioridade": record.get("analise_empresa_prioridade"),
+        })
+
+    for due in dues:
+        group = group_for(due)
+        group["total_due"] += decimal_value(due.get("valor_original"))
+        group["total_due_vinculado"] += decimal_value(due.get("total_vinculado"))
+        group["saldo_due"] += decimal_value(due.get("saldo"))
+
+    for contrato in contratos:
+        group = group_for(contrato)
+        group["total_contrato"] += decimal_value(contrato.get("valor_moeda"))
+        group["saldo_contrato"] += decimal_value(contrato.get("saldo"))
+
+    linhas = [
+        group for group in groups.values()
+        if group["saldo_due"] > SALDO_TOLERANCE
+        or group["saldo_contrato"] > SALDO_TOLERANCE
+    ]
+    result["linhas"] = linhas
+
+    if not context.get("empresa_id"):
+        totals_by_currency = {}
+        for group in linhas:
+            total = totals_by_currency.setdefault(group["moeda"], {
+                "empresa": "TOTAL GERAL",
+                "moeda": group["moeda"],
+                "total_due": Decimal("0"),
+                "total_contrato": Decimal("0"),
+                "total_due_vinculado": Decimal("0"),
+                "saldo_due": Decimal("0"),
+                "saldo_contrato": Decimal("0"),
+            })
+            for key in (
+                "total_due", "total_contrato", "total_due_vinculado",
+                "saldo_due", "saldo_contrato",
+            ):
+                total[key] += group[key]
+        result["totais_gerais"] = [
+            totals_by_currency[currency]
+            for currency in sorted(totals_by_currency)
+        ]
+    return result
+
+
 def _montar_analise_saldos(conn):
     """Monta a análise sem persistir ou alterar vínculos."""
     due_global, due_global_params = global_context_sql("due", g.global_context)
@@ -6668,6 +6862,39 @@ def analise_saldos_contratos():
         totais_cliente_moeda=visible_principal_rows,
         totais_empresa_moeda=dados["totais_empresa_moeda"],
         detalhes_clientes=visible_details,
+        sort=sort,
+        direction=direction,
+        sort_links=sort_links,
+        pagination=pagination,
+    )
+
+
+@app.route("/contratos/analise-vinculos")
+def analise_vinculos_contratos():
+    conn = db()
+    try:
+        dados = _montar_analise_vinculos(conn)
+    finally:
+        conn.close()
+
+    _, sort, direction, sort_links = analise_vinculos_sorting(request.args)
+    principal_rows = _ordenar_analise_vinculos(
+        dados["linhas"], sort, direction
+    )
+    pagination = build_pagination(
+        request.args,
+        len(principal_rows),
+        endpoint="analise_vinculos_contratos",
+    )
+    start = pagination["offset"]
+    visible_rows = principal_rows[start:start + pagination["per_page"]]
+    return render_template(
+        "contratos_analise_vinculos.html",
+        linhas=visible_rows,
+        totais_gerais=dados["totais_gerais"],
+        total_linhas=len(principal_rows),
+        sem_selecao=dados["sem_selecao"],
+        parte_selecionada=dados["parte_selecionada"],
         sort=sort,
         direction=direction,
         sort_links=sort_links,
@@ -9748,6 +9975,37 @@ def novo_contrato():
                            clientes=clientes, cliente_id=cliente_id,
                            competencias=competencias, competencia_id=competencia_id)
 
+def _cliente_id_unico_para_priorizacao(conn, registro, cache=None):
+    """Resolve a identidade do cliente sem inferir vínculos ambíguos."""
+    cliente_id = registro["cliente_id"] if "cliente_id" in registro.keys() else None
+    if cliente_id is not None:
+        return cliente_id
+
+    cliente = registro["cliente"] if "cliente" in registro.keys() else None
+    cache_key = normalize_client_name_key(cliente)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+    candidatos = import_client_candidates(conn, cliente)
+    resolved_id = candidatos[0]["id"] if len(candidatos) == 1 else None
+    if cache is not None:
+        cache[cache_key] = resolved_id
+    return resolved_id
+
+
+def _due_mesmocliente_para_priorizacao(conn, contrato_cliente_id, due, cache=None):
+    due_cliente_id = _cliente_id_unico_para_priorizacao(conn, due, cache=cache)
+    return (
+        contrato_cliente_id is not None
+        and due_cliente_id is not None
+        and contrato_cliente_id == due_cliente_id
+    )
+
+
+def _due_data_lancamento_para_ordenacao(due):
+    data = normalize_date(due.get("data_due") or due.get("created_at"))
+    return (data is None, data or "", due.get("id") or 0)
+
+
 def dues_disponiveis_para_vinculo(conn, contrato):
     empresa_id = empresa_id_por_cnpj(conn, contrato["cnpj"])
     if not empresa_id:
@@ -9764,7 +10022,22 @@ def dues_disponiveis_para_vinculo(conn, contrato):
         HAVING d.valor_original-COALESCE(SUM({movement_effect_sql()}), 0)>?
         ORDER BY d.numero_due
     """, (empresa_id, STATUS_AVERBACAO_SIM, float(SALDO_TOLERANCE))).fetchall()
-    return [decorate_due(row) for row in rows]
+    dues = [decorate_due(row) for row in rows]
+    cliente_cache = {}
+    contrato_cliente_id = _cliente_id_unico_para_priorizacao(
+        conn, contrato, cache=cliente_cache
+    )
+    for due in dues:
+        due["mesmo_cliente"] = _due_mesmocliente_para_priorizacao(
+            conn, contrato_cliente_id, due, cache=cliente_cache
+        )
+    return sorted(
+        dues,
+        key=lambda due: (
+            not due["mesmo_cliente"],
+            *_due_data_lancamento_para_ordenacao(due),
+        ),
+    )
 
 
 def carregar_detalhe_contrato(conn, contrato_id):

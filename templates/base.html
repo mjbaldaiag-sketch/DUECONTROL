@@ -71,6 +71,7 @@
             </div>
             <div class="sidebar-submenu" id="submenu-contracts" data-submenu{% if not contracts_active %} hidden{% endif %}>
               <a href="{{ url_for('analise_saldos_contratos') }}"{% if request.path == url_for('analise_saldos_contratos') %} class="is-active" aria-current="page"{% endif %}>Análise de saldos</a>
+              <a href="{{ url_for('analise_vinculos_contratos') }}"{% if request.path == url_for('analise_vinculos_contratos') %} class="is-active" aria-current="page"{% endif %}>Análise de vínculos</a>
               <a href="{{ url_for('relatorio_vinculos_contratos') }}"{% if request.path.startswith('/contratos/relatorio-vinculos') %} class="is-active" aria-current="page"{% endif %}>Relatório de vínculos</a>
               <a href="{{ url_for('relatorios_contratos') }}"{% if request.path.startswith('/contratos/relatorios') %} class="is-active" aria-current="page"{% endif %}>Relatórios</a>
             </div>

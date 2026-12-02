@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% from "_pagination.html" import render_pagination %}
+{% from "_sorting.html" import sortable_header %}
+{% block content %}
+<div class="print-report link-analysis-report">
+  <div class="report-actions">
+    <button class="btn" type="button" onclick="window.print()">Imprimir relat&oacute;rio</button>
+    <a class="btn secondary" href="{{ url_for('lista_contratos') }}">Voltar aos Contratos</a>
+  </div>
+
+  <div class="report-title">
+    <h1>An&aacute;lise de V&iacute;nculos</h1>
+    <p class="muted">Vis&atilde;o comparativa dos volumes de DU-Es e Contratos de C&acirc;mbio dispon&iacute;veis para vincula&ccedil;&atilde;o.</p>
+  </div>
+
+  {% if sem_selecao %}
+  <div class="link-analysis-selection-required" role="status">
+    <strong>Selecione um Cliente/Contraparte</strong>
+    <span>Escolha um cliente ou banco/contraparte no contexto global para carregar a an&aacute;lise.</span>
+  </div>
+  {% else %}
+  <div class="report-context">
+    <span>Filtro: {{ parte_selecionada.label }}</span>
+    <span>{{ total_linhas }} empresa(s) e moeda(s) com saldo dispon&iacute;vel</span>
+    <span>DU-Es consideradas: somente com STATUS AVERBA&Ccedil;&Atilde;O = SIM.</span>
+  </div>
+
+  <p class="muted link-analysis-note">
+    Os totais registrados incluem os volumes completos dos registros eleg&iacute;veis; os saldos refletem a disponibilidade efetiva para novos v&iacute;nculos.
+  </p>
+
+  <section class="report-section">
+    <div class="table-wrap">
+      <table class="compact-table link-analysis-table" data-sortable-server>
+        <thead>
+          <tr>
+            {{ sortable_header('Empresa', 'empresa', sort, direction, sort_links) }}
+            {{ sortable_header('Moeda', 'moeda', sort, direction, sort_links) }}
+            {{ sortable_header('TOTAL DU-Es', 'total_due', sort, direction, sort_links, 'number') }}
+            {{ sortable_header('TOTAL CONTRATOS', 'total_contrato', sort, direction, sort_links, 'number') }}
+            {{ sortable_header('TOTAL DU-Es VINCULADAS', 'total_due_vinculado', sort, direction, sort_links, 'number') }}
+            {{ sortable_header('SALDO DISPONÍVEL DU-E', 'saldo_due', sort, direction, sort_links, 'number') }}
+            {{ sortable_header('SALDO CONTRATOS', 'saldo_contrato', sort, direction, sort_links, 'number') }}
+          </tr>
+        </thead>
+        <tbody>
+        {% for linha in linhas %}
+          <tr>
+            <td>{{ linha.empresa or '-' }}</td>
+            <td><span class="currency-badge {{ linha.moeda|currency_class }}">{{ linha.moeda or '-' }}</span></td>
+            <td>{{ linha.total_due|currency_amount(linha.moeda) }}</td>
+            <td>{{ linha.total_contrato|currency_amount(linha.moeda) }}</td>
+            <td><span class="link-analysis-value link-analysis-value--linked">{{ linha.total_due_vinculado|currency_amount(linha.moeda) }}</span></td>
+            <td><span class="link-analysis-value link-analysis-value--available">{{ linha.saldo_due|currency_amount(linha.moeda) }}</span></td>
+            <td><span class="link-analysis-value link-analysis-value--available">{{ linha.saldo_contrato|currency_amount(linha.moeda) }}</span></td>
+          </tr>
+        {% else %}
+          <tr><td colspan="7" class="empty">Nenhum saldo de DU-E ou Contrato encontrado para os filtros selecionados.</td></tr>
+        {% endfor %}
+        </tbody>
+        {% if totais_gerais %}
+        <tfoot>
+        {% for total in totais_gerais %}
+          <tr class="link-analysis-total-row">
+            <th>TOTAL GERAL</th>
+            <th><span class="currency-badge {{ total.moeda|currency_class }}">{{ total.moeda }}</span></th>
+            <th>{{ total.total_due|currency_amount(total.moeda) }}</th>
+            <th>{{ total.total_contrato|currency_amount(total.moeda) }}</th>
+            <th><span class="link-analysis-value link-analysis-value--linked">{{ total.total_due_vinculado|currency_amount(total.moeda) }}</span></th>
+            <th><span class="link-analysis-value link-analysis-value--available">{{ total.saldo_due|currency_amount(total.moeda) }}</span></th>
+            <th><span class="link-analysis-value link-analysis-value--available">{{ total.saldo_contrato|currency_amount(total.moeda) }}</span></th>
+          </tr>
+        {% endfor %}
+        </tfoot>
+        {% endif %}
+      </table>
+    </div>
+  </section>
+
+  {{ render_pagination(pagination, 'Paginação da análise de vínculos') }}
+  {% endif %}
+</div>
+{% endblock %}
