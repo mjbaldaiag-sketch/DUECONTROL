@@ -7154,6 +7154,7 @@ def exportar_contratos():
         vinculos = conn.execute(f"""
             SELECT v.id, v.due_id, v.contrato_id, v.valor_vinculado, v.observacao,
                    v.created_at, c.numero_contrato, c.moeda AS contrato_moeda,
+                   c.cliente AS cliente,
                    d.numero_due, d.chave_acesso, d.created_at AS data_lancamento,
                    COALESCE(SUM(m.valor), v.valor_vinculado) AS valor_calculado
             FROM due_contratos v
@@ -7248,7 +7249,8 @@ def exportar_contratos():
     vinculos_data = []
     vinculo_labels = {
         "id": "Vínculo ID", "due_id": "DU-E ID", "contrato_id": "Contrato ID",
-        "numero_contrato": "Número do contrato", "numero_due": "Número da DU-E",
+        "numero_contrato": "Número do contrato", "cliente": "Clientes",
+        "numero_due": "Número da DU-E",
         "chave_acesso": "Chave de acesso", "data_lancamento": "Data de lançamento",
         "contrato_moeda": "Moeda do contrato", "valor_moeda": "Valor na moeda",
         "valor_vinculado": "Valor vinculado registrado",

@@ -226,17 +226,27 @@ class ContractExportInvoiceTests(unittest.TestCase):
             [column for column in vinculo_columns if column not in {"Valor na moeda", "Status"}],
             [
                 "Vínculo ID", "DU-E ID", "Contrato ID", "Número do contrato",
-                "Número da DU-E", "Chave de acesso", "Data de lançamento",
+                "Clientes", "Número da DU-E", "Chave de acesso", "Data de lançamento",
                 "Moeda do contrato", "Valor vinculado registrado",
                 "Valor vinculado calculado", "Observação", "Vínculo criado em",
                 "Empresa - Apelido", "Invoices relacionadas",
             ],
         )
         self.assertEqual(
+            vinculo_columns[vinculo_columns.index("Número do contrato") + 1],
+            "Clientes",
+        )
+        self.assertEqual(
             vinculo_columns[vinculo_columns.index("Moeda do contrato") + 1],
             "Valor na moeda",
         )
         self.assertEqual(vinculo_columns[-1], "Status")
+        contract_clients = contracts.set_index("Número do contrato")["Cliente"].to_dict()
+        for _, vinculo_row in vinculos.iterrows():
+            self.assertEqual(
+                vinculo_row["Clientes"],
+                contract_clients[vinculo_row["Número do contrato"]],
+            )
         for contract_number in ("C-OPEN", "C-ZERO"):
             vinculo_row = vinculos.loc[
                 vinculos["Número do contrato"] == contract_number
